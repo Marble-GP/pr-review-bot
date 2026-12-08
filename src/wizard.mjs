@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 
 import { saveConfig } from "../lib/config.mjs";
 import { sh } from "../lib/shell.mjs";
+import { checkRepoPolicy, createPrbotPolicy, manualPolicyInstructions, WORKFLOW_PATH } from "../lib/policy.mjs";
 
 const ROOT = resolve(process.cwd());
 
@@ -313,6 +314,11 @@ function writeWorkflow(config) {
 #   PR の差分は gh pr diff でテキストとして取得するだけ。
 # - フォークからの PR には Secrets と書き込みトークンを与えないため、既定でスキップする。
 #   （フォーク PR もレビューしたい場合は if 条件を外す前に必ず脅威モデルを確認すること）
+#
+# 公開リポジトリの場合:
+# - GitHub は公開リポジトリでの pull_request_target を既定でブロックする。
+#   このワークフローだけを対象に pull_request_target を許可する Actions ポリシーが必要
+#   （prbot init が作成を提案する。確認は prbot doctor）。
 name: prbot PR Review
 
 on:
@@ -370,8 +376,44 @@ function writeGitignore() {
   }
 }
 
+async function ensureActionsPolicy(config) {
+  if (config.workflowMode !== "actions") return;
+  step(5, "Actions ポリシーの確認 (pull_request_target)");
+  info("GitHub は公開リポジトリでの pull_request_target を既定でブロックします（2026-12-02 から）。");
+  info("許可するポリシーがないと、ワークフローは startup_failure になり起動しません。");
+  const res = checkRepoPolicy(config.repo);
+  if (res.status === "not_required") { ok("非公開リポジトリのため、ポリシー設定は不要です"); return; }
+  if (res.status === "allowed") { ok(`${WORKFLOW_PATH} で pull_request_target は許可済みです`); return; }
+  if (res.status === "unknown") {
+    warn("ポリシーを確認できませんでした（gh の認証やリポジトリの管理権限を確認してください）");
+    if (res.error) info(res.error.split("\n")[0]);
+    manualPolicyInstructions(config.repo).forEach((l) => info(l));
+    return;
+  }
+  if (res.status === "blocked_by_policy") {
+    warn("既存の Actions ポリシーが pull_request_target を許可していません:");
+    res.blocking.forEach((p) => info(`- ${p.name} (id ${p.id})`));
+    info("そのポリシーの許可イベントに pull_request_target を追加してください（自動では変更しません）。");
+    return;
+  }
+  // blocked_by_default
+  warn("このリポジトリでは pull_request_target がブロックされます");
+  const doCreate = await askYesNo(
+    `${WORKFLOW_PATH} だけを対象に pull_request_target を許可するポリシーを作成しますか?`, true);
+  if (!doCreate) { manualPolicyInstructions(config.repo).forEach((l) => info(l)); return; }
+  const created = createPrbotPolicy(config.repo);
+  if (created.ok) {
+    ok(`ポリシーを作成しました${created.policy?.id ? ` (id ${created.policy.id})` : ""}`);
+    info("他のワークフローには影響しません");
+  } else {
+    fail("ポリシーの作成に失敗しました（リポジトリの管理権限が必要です）");
+    info(created.error.split("\n")[0]);
+    manualPolicyInstructions(config.repo).forEach((l) => info(l));
+  }
+}
+
 async function testRun(config) {
-  step(6, "動作確認");
+  step(7, "動作確認");
   const doTest = await askYesNo("ローカルで dry-run テストを実行しますか?", false);
   if (!doTest) {
     info("スキップしました。後で `node .prbot/review.mjs --pr <番号> --dry-run` で実行できます。");
@@ -410,8 +452,9 @@ async function main() {
   writeAgentFile(config);
   writeWorkflow(config);
   writeGitignore();
+  await ensureActionsPolicy(config);
 
-  step(5, "導入完了サマリ");
+  step(6, "導入完了サマリ");
   console.log("");
   console.log(`${c.green}${c.bold}セットアップが完了しました！${c.reset}`);
   console.log("");
@@ -446,7 +489,7 @@ async function main() {
 }
 
 // export for testing
-export { collectConfig, writeConfig, writeAgentFile, writeWorkflow, writeGitignore, checkPrerequisites };
+export { collectConfig, writeConfig, writeAgentFile, writeWorkflow, writeGitignore, checkPrerequisites, ensureActionsPolicy };
 
 const isEntry = process.argv[1] && /[\\/]wizard\.mjs$/.test(process.argv[1]);
 if (isEntry) {

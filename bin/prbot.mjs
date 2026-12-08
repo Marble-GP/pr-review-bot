@@ -102,6 +102,26 @@ async function main() {
     console.log(`  ワークフロー: ${existsSync(wfPath) ? "存在" : "未作成"}`);
     const ghAuth = sh("gh", ["auth", "status"]);
     console.log(`  gh 認証:     ${ghAuth.status === 0 ? "OK" : "未認証 (gh auth login)"}`);
+    // 公開リポジトリでは pull_request_target が既定でブロックされるため、ポリシーを確認する
+    if (existsSync(wfPath) && existsSync(cfgPath) && ghAuth.status === 0) {
+      const { checkRepoPolicy, manualPolicyInstructions } = await import("../lib/policy.mjs");
+      let repo = null;
+      try { repo = JSON.parse(readFileSync(cfgPath, "utf8")).repo; } catch { /* 設定不正は無視 */ }
+      if (repo) {
+        const res = checkRepoPolicy(repo);
+        const label = {
+          not_required: "OK (非公開リポジトリのため不要)",
+          allowed: "OK (pull_request_target 許可済み)",
+          blocked_by_default: "NG (公開リポジトリの既定ポリシーで pull_request_target がブロックされます)",
+          blocked_by_policy: `NG (既存ポリシーが pull_request_target を許可していません: ${(res.blocking ?? []).map((p) => p.name).join(", ")})`,
+          unknown: `確認不可 (${(res.error ?? "").split("\n")[0]})`,
+        }[res.status];
+        console.log(`  Actions ポリシー: ${label}`);
+        if (res.status === "blocked_by_default" || res.status === "unknown") {
+          for (const l of manualPolicyInstructions(repo)) console.log(`        ${l}`);
+        }
+      }
+    }
     // 旧版（v1.0.x）が生成したプロジェクトルートの設定ファイルを検出して警告する
     const legacyCfg = join(ROOT, "opencode.jsonc");
     if (existsSync(legacyCfg)) {

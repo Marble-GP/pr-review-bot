@@ -47,6 +47,7 @@ prbot init
 - 差分上限文字数 / タイムアウト
 - 除外ファイルパターン
 - 自動実行方法 (GitHub Actions / 手動)
+- Actions ポリシーの作成 (公開リポジトリのみ。下記「3. 公開リポジトリでの Actions ポリシー」参照)
 
 生成されるファイル:
 
@@ -63,7 +64,27 @@ prbot init
 利用する LLM プロバイダの API キーをリポジトリの Secrets に登録してください
 (例: `ANTHROPIC_API_KEY`)。
 
-### 3. コミット & PR 作成
+### 3. 公開リポジトリでの Actions ポリシー
+
+GitHub は 2026-12-02 から、公開リポジトリでの `pull_request_target` を既定のポリシーでブロックしています。
+許可するポリシーがないと、prbot のワークフローは **startup_failure** になり、ジョブが 1 つも起動しません
+(run の Annotations に ``GitHub restricts `pull_request_target` on public repositories by default.`` と表示されます)。
+
+`prbot init` はリポジトリが公開かどうかを調べ、必要なら次のポリシーの作成を提案します。
+
+- 対象: `.github/workflows/prbot-review.yml` のみ (他のワークフローには影響しない)
+- ルール: Restrict events で `pull_request_target` を許可
+- Enforcement: Active
+
+作成にはリポジトリの管理権限が必要です。手動で作る場合は、リポジトリの
+Settings > Actions > Policies から同じ内容で作成してください。設定状況は `prbot doctor` で確認できます。
+非公開リポジトリでは不要です。
+
+> 既存の Actions ポリシーが prbot-review.yml に適用され、その許可イベントに `pull_request_target` が
+> 含まれていない場合もブロックされます。`prbot doctor` が該当ポリシー名を表示するので、
+> そのポリシーに `pull_request_target` を追加してください (prbot は既存ポリシーを変更しません)。
+
+### 4. コミット & PR 作成
 
 ```bash
 git add .prbot .prbot.json .opencode .github
@@ -73,7 +94,7 @@ git push
 
 PR を作成すると自動的にレビューが投稿されます。
 
-### 4. 手動実行
+### 5. 手動実行
 
 ```bash
 # dry-run (投稿せず結果を表示)
@@ -86,7 +107,7 @@ node .prbot/review.mjs --pr 42
 prbot review --pr 42 --dry-run
 ```
 
-### 5. 環境診断
+### 6. 環境診断
 
 ```bash
 prbot doctor
@@ -196,6 +217,9 @@ git commit -m "chore: migrate prbot to agent-scoped permissions"
 - `opencode run` が失敗する → `opencode auth login <provider>` で認証確認
 - `gh pr view` が失敗する → `gh auth status` で認証確認
 - 差分が大きすぎる → `maxDiffChars` を調整、または `excludePaths` で除外
+- run が startup_failure になりジョブが起動しない → 公開リポジトリで `pull_request_target` がブロックされている。
+  `prbot doctor` で確認し、「3. 公開リポジトリでの Actions ポリシー」の手順でポリシーを作成する。
+  startup_failure の run は再実行できないため、作成後に PR を更新 (push、または close/reopen) してレビューを起動し直す。
 
 ## ライセンス
 
