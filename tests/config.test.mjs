@@ -51,3 +51,17 @@ test("loadConfig reports JSON parse errors", async () => {
   const { loadConfig } = await import("../lib/config.mjs");
   assert.throws(() => loadConfig(p), /JSON が不正/);
 });
+
+test("maxChunks defaults to 5 and is validated", async () => {
+  const { workflowTimeoutMinutes } = await import("../lib/config.mjs");
+  assert.equal(validateConfig({ repo: "o/r", model: "p/m" }).maxChunks, 5);
+  assert.equal(validateConfig({ repo: "o/r", model: "p/m", maxChunks: 1 }).maxChunks, 1);
+  assert.equal(validateConfig({ repo: "o/r", model: "p/m", maxChunks: 20 }).maxChunks, 20);
+  for (const bad of [0, 21, 2.5, "3", -1]) {
+    assert.throws(() => validateConfig({ repo: "o/r", model: "p/m", maxChunks: bad }), /maxChunks/);
+  }
+  assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 15, maxChunks: 5 }), 90);
+  assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 15, maxChunks: 1 }), 30);
+  assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 60, maxChunks: 20 }), 360);
+  assert.equal(workflowTimeoutMinutes({}), 90);
+});

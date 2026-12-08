@@ -32,6 +32,15 @@ test("generated workflow runs the trusted base commit only", () => {
   assert.doesNotMatch(wf, /ref: \$\{\{ github\.event\.pull_request\.head/);
   assert.doesNotMatch(wf, /github\.head_ref/);
   assert.match(wf, /secrets\.OPENCODE_API_KEY/);
+  // 分割レビューの最大回数ぶんのジョブ時間を確保する（既定 15 分 × 5 回 + 15 分）
+  assert.match(wf, /timeout-minutes: 90\r?\n/);
+});
+
+test("job timeout follows timeoutMinutes x maxChunks", () => {
+  rmSync(join(dir, ".github"), { recursive: true, force: true });
+  writeWorkflow({ workflowMode: "actions", secretName: "K", model: "p/m", timeoutMinutes: 10, maxChunks: 3 });
+  const wf = readFileSync(join(dir, ".github/workflows/prbot-review.yml"), "utf8");
+  assert.match(wf, /timeout-minutes: 45\r?\n/);
 });
 
 test("review permissions live in a dedicated agent file, not project config", () => {

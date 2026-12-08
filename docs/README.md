@@ -44,7 +44,7 @@ prbot init
 - 使用モデル (provider/model) — 例: `anthropic/claude-sonnet-5-5`
 - レビュー言語 (日本語/英語)
 - ドラフト PR のスキップ
-- 差分上限文字数 / タイムアウト
+- 差分上限文字数 / タイムアウト / 分割レビューの最大回数
 - 除外ファイルパターン
 - 自動実行方法 (GitHub Actions / 手動)
 - Actions ポリシーの作成 (公開リポジトリのみ。下記「3. 公開リポジトリでの Actions ポリシー」参照)
@@ -124,10 +124,45 @@ prbot doctor
   "skipDrafts": true,
   "maxDiffChars": 120000,
   "timeoutMinutes": 15,
-  "excludePaths": ["package-lock.json", "yarn.lock", "*.min.js"],
+  "maxChunks": 5,
+  "excludePaths": ["package-lock.json", "yarn.lock", "*.min.js", "**/third_party/**", "**/vendor/**"],
   "workflowMode": "actions"
 }
 ```
+
+| キー | 意味 |
+|---|---|
+| `maxDiffChars` | 1 回のレビューで OpenCode に渡す差分の上限文字数 |
+| `timeoutMinutes` | OpenCode 1 回あたりのタイムアウト（分） |
+| `maxChunks` | 大きい PR を分割レビューする最大回数（1〜20、既定 5）。OpenCode の実行回数の上限 |
+| `excludePaths` | レビュー対象外のパス。`/` を含むパターンはパス全体、含まないものはファイル名に一致。`**/` は 0 階層以上のディレクトリに一致 |
+
+### 大きい PR の分割レビュー
+
+差分が `maxDiffChars` を超える場合、先頭だけを切り出すことはせず、次のように分割してレビューします。
+
+1. `excludePaths` に一致するファイルを除外する（既定で `third_party/`・`vendor/`・`node_modules/` 配下を除外）。
+2. 残りをファイル単位で順に `maxDiffChars` 以内の塊に詰める。1 ファイルが上限を超える場合は変更箇所（ハンク）単位で分け、
+   各断片にファイルヘッダを付ける。1 ハンクだけで上限を超える場合は、そのハンクを途中で切り捨てる。
+3. 塊ごとに OpenCode を実行する（最大 `maxChunks` 回）。各回には「何回中何回目か」「この回のファイル」
+   「PR の全変更ファイル一覧」を渡す。
+4. 結果を「パート 1/3」などの見出し付きで 1 件のレビューにまとめて投稿する。
+
+レビューできなかったファイルは、まとめて投稿するレビューの末尾に**ファイル名で**明記します。
+
+- `maxChunks` を超えてレビューしなかったファイル
+- 一部だけをレビューしたファイル
+- 失敗したパート
+
+一部のパートが失敗しても、成功したパートの結果は投稿します。全パートが失敗した場合は投稿せず、ジョブを失敗させます。
+失敗の詳細（stderr）はジョブログにだけ出し、PR のコメントには載せません。
+
+所要時間は最大で `timeoutMinutes × maxChunks` です。ランナーはこの持ち時間を超えそうになると残りのパートを打ち切り、
+取れた結果だけを投稿します。生成されるワークフローのジョブタイムアウトは `timeoutMinutes × maxChunks + 15` 分
+（上限 360 分）です。既存のワークフローで `timeout-minutes: 30` のままの場合は、この値に合わせて変更してください。
+
+なお、Actions でチェックアウトしているのはベースコミットだけです。エージェントがリポジトリ内のファイルを
+読みに行けるのは PR 以前から存在するコードに限られ、PR で追加・変更された内容は差分からしか見えません。
 
 ## レビュー観点のカスタマイズ
 
@@ -216,7 +251,9 @@ git commit -m "chore: migrate prbot to agent-scoped permissions"
 
 - `opencode run` が失敗する → `opencode auth login <provider>` で認証確認
 - `gh pr view` が失敗する → `gh auth status` で認証確認
-- 差分が大きすぎる → `maxDiffChars` を調整、または `excludePaths` で除外
+- 「レビューしていません」とファイルが列挙される → `maxChunks` を増やす、`excludePaths` で生成物や取り込んだライブラリを除外する、
+  または PR を分ける
+- 「全体の制限時間に達したため実行しませんでした」 → `timeoutMinutes` を見直す（ワークフローの `timeout-minutes` も合わせて変更）
 - run が startup_failure になりジョブが起動しない → 公開リポジトリで `pull_request_target` がブロックされている。
   `prbot doctor` で確認し、「3. 公開リポジトリでの Actions ポリシー」の手順でポリシーを作成する。
   startup_failure の run は再実行できないため、作成後に PR を更新 (push、または close/reopen) してレビューを起動し直す。

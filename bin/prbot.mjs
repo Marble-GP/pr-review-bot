@@ -102,6 +102,23 @@ async function main() {
     console.log(`  ワークフロー: ${existsSync(wfPath) ? "存在" : "未作成"}`);
     const ghAuth = sh("gh", ["auth", "status"]);
     console.log(`  gh 認証:     ${ghAuth.status === 0 ? "OK" : "未認証 (gh auth login)"}`);
+    // 分割レビューに必要なジョブ時間がワークフローの timeout-minutes に収まるか確認する
+    if (existsSync(wfPath) && existsSync(cfgPath)) {
+      const { validateConfig, workflowTimeoutMinutes } = await import("../lib/config.mjs");
+      try {
+        const cfg = validateConfig(JSON.parse(readFileSync(cfgPath, "utf8")));
+        const m = readFileSync(wfPath, "utf8").match(/^\s*timeout-minutes:\s*(\d+)/m);
+        const need = workflowTimeoutMinutes(cfg);
+        if (m && Number(m[1]) < need) {
+          console.log(`  ジョブ時間:   NG (timeout-minutes: ${m[1]}。分割レビュー最大 ${cfg.maxChunks} 回には ${need} 分が必要)`);
+          console.log(`        ${wfPath} の timeout-minutes を ${need} に変更してください。`);
+        } else if (m) {
+          console.log(`  ジョブ時間:   OK (timeout-minutes: ${m[1]})`);
+        }
+      } catch (e) {
+        console.log(`  設定の検証:   NG (${e.message.split("\n")[0]})`);
+      }
+    }
     // 公開リポジトリでは pull_request_target が既定でブロックされるため、ポリシーを確認する
     if (existsSync(wfPath) && existsSync(cfgPath) && ghAuth.status === 0) {
       const { checkRepoPolicy, manualPolicyInstructions } = await import("../lib/policy.mjs");

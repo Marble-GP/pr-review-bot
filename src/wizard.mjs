@@ -7,7 +7,8 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 
-import { saveConfig } from "../lib/config.mjs";
+import { saveConfig, MAX_CHUNKS_LIMIT, workflowTimeoutMinutes } from "../lib/config.mjs";
+import { DEFAULT_EXCLUDE_PATHS } from "../lib/diff.mjs";
 import { sh } from "../lib/shell.mjs";
 import { checkRepoPolicy, createPrbotPolicy, manualPolicyInstructions, WORKFLOW_PATH } from "../lib/policy.mjs";
 
@@ -161,7 +162,11 @@ async function collectConfig(args) {
   const timeoutMinutes = parseInt(timeoutStr, 10);
   if (!Number.isInteger(maxDiffChars) || maxDiffChars < 1000) { fail("差分上限は 1000 以上の整数で指定してください"); process.exit(1); }
   if (!Number.isInteger(timeoutMinutes) || timeoutMinutes < 1) { fail("タイムアウトは 1 以上の整数で指定してください"); process.exit(1); }
-  const excludeRaw = await ask("除外ファイルパターン（カンマ区切り、空でスキップ）", "package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.map");
+  info("差分が上限文字数を超える場合は、ファイル単位で分割して複数回レビューします。");
+  const maxChunksStr = await ask("大きい PR を分割レビューする最大回数", "5");
+  const maxChunks = parseInt(maxChunksStr, 10);
+  if (!Number.isInteger(maxChunks) || maxChunks < 1 || maxChunks > MAX_CHUNKS_LIMIT) { fail(`分割回数は 1 以上 ${MAX_CHUNKS_LIMIT} 以下の整数で指定してください`); process.exit(1); }
+  const excludeRaw = await ask("除外ファイルパターン（カンマ区切り、空でスキップ）", DEFAULT_EXCLUDE_PATHS.join(","));
   const excludePaths = excludeRaw ? excludeRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
 
   const workflowMode = await askChoice("自動実行の方法", [
@@ -173,6 +178,7 @@ async function collectConfig(args) {
     repo, model, language: langCode, skipDrafts, secretName,
     maxDiffChars,
     timeoutMinutes,
+    maxChunks,
     excludePaths,
     workflowMode: workflowMode.label.startsWith("GitHub") ? "actions" : "manual",
   };
@@ -335,7 +341,7 @@ jobs:
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${workflowTimeoutMinutes(config)}
     steps:
       - name: Checkout trusted base commit
         uses: actions/checkout@v4
