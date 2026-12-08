@@ -102,6 +102,12 @@ async function main() {
     console.log(`  ワークフロー: ${existsSync(wfPath) ? "存在" : "未作成"}`);
     const ghAuth = sh("gh", ["auth", "status"]);
     console.log(`  gh 認証:     ${ghAuth.status === 0 ? "OK" : "未認証 (gh auth login)"}`);
+    // base.sha は PR 作成時のベースのまま更新されないため、main の prbot 更新が既存 PR に反映されない
+    if (existsSync(wfPath) && /ref:\s*\$\{\{\s*github\.event\.pull_request\.base\.sha\s*\}\}/.test(readFileSync(wfPath, "utf8"))) {
+      console.log(`  チェックアウト: NG (ref が github.event.pull_request.base.sha です)`);
+      console.log(`        PR 作成時のベースのまま更新されず、既存 PR では古いランナーが動き続けます。`);
+      console.log(`        ${wfPath} の ref を \${{ github.sha }} に変更してください。`);
+    }
     // 分割レビューに必要なジョブ時間がワークフローの timeout-minutes に収まるか確認する
     if (existsSync(wfPath) && existsSync(cfgPath)) {
       const { validateConfig, workflowTimeoutMinutes } = await import("../lib/config.mjs");

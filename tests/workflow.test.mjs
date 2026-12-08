@@ -16,7 +16,7 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("generated workflow runs the trusted base commit only", () => {
+test("generated workflow runs the trusted default-branch commit only", () => {
   writeWorkflow({
     workflowMode: "actions",
     secretName: "OPENCODE_API_KEY",
@@ -25,22 +25,26 @@ test("generated workflow runs the trusted base commit only", () => {
   const wf = readFileSync(join(dir, ".github/workflows/prbot-review.yml"), "utf8");
 
   assert.match(wf, /pull_request_target:/);
-  assert.match(wf, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  // ワークフロー定義と同じコミット（デフォルトブランチの最新）のランナーを使う。
+  // base.sha は PR 作成時のまま更新されず、main の prbot 更新が既存 PR に反映されない
+  const refs = [...wf.matchAll(/^\s*ref:\s*(.+)$/gm)].map((m) => m[1].trim());
+  assert.deepEqual(refs, ["${{ github.sha }}"]);
+  assert.doesNotMatch(wf, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
   assert.match(wf, /persist-credentials: false/);
   assert.match(wf, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
   // PR 側のコードをチェックアウトしない
   assert.doesNotMatch(wf, /ref: \$\{\{ github\.event\.pull_request\.head/);
   assert.doesNotMatch(wf, /github\.head_ref/);
   assert.match(wf, /secrets\.OPENCODE_API_KEY/);
-  // 分割レビューの最大回数ぶんのジョブ時間を確保する（既定 15 分 × 5 回 + 15 分）
-  assert.match(wf, /timeout-minutes: 90\r?\n/);
+  // 分割レビューの最大回数 + 統合パスぶんのジョブ時間を確保する（既定 15 分 × (5 + 1) 回 + 15 分）
+  assert.match(wf, /timeout-minutes: 105\r?\n/);
 });
 
 test("job timeout follows timeoutMinutes x maxChunks", () => {
   rmSync(join(dir, ".github"), { recursive: true, force: true });
   writeWorkflow({ workflowMode: "actions", secretName: "K", model: "p/m", timeoutMinutes: 10, maxChunks: 3 });
   const wf = readFileSync(join(dir, ".github/workflows/prbot-review.yml"), "utf8");
-  assert.match(wf, /timeout-minutes: 45\r?\n/);
+  assert.match(wf, /timeout-minutes: 55\r?\n/);
 });
 
 test("review permissions live in a dedicated agent file, not project config", () => {
@@ -75,4 +79,19 @@ test("runner launches the dedicated prbot-review agent", () => {
   assert.doesNotMatch(src, /--agent", "plan"/);
   // エージェント定義ファイルがない場合は事前に明確なエラーを出す
   assert.match(src, /prbot-review\.md が見つかりません/);
+});
+
+test("wizard copies every lib module the runner imports (transitively)", async () => {
+  const { RUNNER_LIB_FILES } = await import("../src/wizard.mjs");
+  const libDir = new URL("../lib/", import.meta.url);
+  const needed = new Set();
+  const visit = (src) => {
+    for (const m of src.matchAll(/from "(?:\.\.\/lib\/|\.\/)([\w-]+\.mjs)"/g)) {
+      if (needed.has(m[1])) continue;
+      needed.add(m[1]);
+      visit(readFileSync(new URL(m[1], libDir), "utf8"));
+    }
+  };
+  visit(readFileSync(new URL("../src/review.mjs", import.meta.url), "utf8"));
+  for (const f of needed) assert.ok(RUNNER_LIB_FILES.includes(f), `${f} is imported by the runner but not copied`);
 });

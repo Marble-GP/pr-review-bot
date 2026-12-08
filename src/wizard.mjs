@@ -179,12 +179,17 @@ async function collectConfig(args) {
     maxDiffChars,
     timeoutMinutes,
     maxChunks,
+    integrate: true,
+    fetchHeadFiles: true,
     excludePaths,
     workflowMode: workflowMode.label.startsWith("GitHub") ? "actions" : "manual",
   };
 }
 
 function ensureDir(p) { if (!existsSync(p)) mkdirSync(p, { recursive: true }); }
+
+// review.mjs が実行時に読み込む lib ファイル（.prbot/lib にコピーする）
+export const RUNNER_LIB_FILES = ["config.mjs", "crosscheck.mjs", "diff.mjs", "headfiles.mjs", "prompt.mjs", "shell.mjs"];
 
 function writeConfig(config) {
   step(3, "設定ファイルの生成");
@@ -200,9 +205,10 @@ function writeConfig(config) {
   const libSrc = resolve(wizardDir, "..", "lib");
   const libDest = join(ROOT, ".prbot", "lib");
   ensureDir(libDest);
-  for (const f of ["config.mjs", "diff.mjs", "prompt.mjs", "shell.mjs"]) {
+  for (const f of RUNNER_LIB_FILES) {
     const s = join(libSrc, f);
-    if (existsSync(s)) copyFileSync(s, join(libDest, f));
+    if (!existsSync(s)) throw new Error(`lib/${f} が見つかりません`);
+    copyFileSync(s, join(libDest, f));
   }
   if (existsSync(runnerSrc)) copyFileSync(runnerSrc, runnerDest);
   else {
@@ -314,10 +320,14 @@ function writeWorkflow(config) {
   const content = `# prbot PR Review
 #
 # 信頼モデル:
-# - pull_request_target を使い、ワークフロー定義は常にベースブランチ側のものを使う。
+# - pull_request_target を使い、ワークフロー定義は常にデフォルトブランチの最新のものを使う。
 #   PR 側でこのワークフローを書き換えても、マージされるまで実行されない。
-# - チェックアウトするのはベースコミットのみ。PR のコードはチェックアウトも実行もしない。
-#   PR の差分は gh pr diff でテキストとして取得するだけ。
+# - チェックアウトするのは github.sha（デフォルトブランチの最新コミット）のみ。
+#   ワークフロー定義と同じコミットのランナー（.prbot/）が動く。
+#   github.event.pull_request.base.sha は PR 作成時のベースのまま更新されないため使わない
+#   （使うと、main で prbot を更新しても既存 PR では古いランナーが動き続ける）。
+# - PR のコードはチェックアウトも実行もしない。差分は gh pr diff、PR 適用後のファイルは
+#   GitHub API でテキストとして取得するだけ。
 # - フォークからの PR には Secrets と書き込みトークンを与えないため、既定でスキップする。
 #   （フォーク PR もレビューしたい場合は if 条件を外す前に必ず脅威モデルを確認すること）
 #
@@ -343,10 +353,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${workflowTimeoutMinutes(config)}
     steps:
-      - name: Checkout trusted base commit
+      - name: Checkout trusted default-branch commit
         uses: actions/checkout@v4
         with:
-          ref: \${{ github.event.pull_request.base.sha }}
+          ref: \${{ github.sha }}
           persist-credentials: false
 
       - name: Setup Node.js

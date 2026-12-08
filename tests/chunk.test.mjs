@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  buildChunks, splitFileDiff, splitHunks, splitDiff, filterDiff, isExcluded, globToRegExp,
+  buildChunks, splitFileDiff, splitHunk, splitHunks, splitDiff, filterDiff, isExcluded, globToRegExp,
   DEFAULT_EXCLUDE_PATHS,
 } from "../lib/diff.mjs";
 
@@ -86,17 +86,85 @@ test("a large file is split at hunk boundaries, each piece with the header", () 
   assert.equal(pieces.map((p) => p.text.slice(h.length)).join(""), hunks.join(""));
 });
 
-test("a single hunk larger than the limit is cut on a line boundary and marked", () => {
-  const d = fileDiff("huge.cpp", [400]);
+// ハンクヘッダの行数表記と、本文の行数が一致しているか検証する
+function checkHunkHeaders(text) {
+  const hunks = text.split(/^(?=@@ )/m).filter((h) => h.startsWith("@@ "));
+  const starts = [];
+  for (const h of hunks) {
+    const [head, ...body] = h.split("\n");
+    const m = head.match(/^@@ -(\d+),(\d+) \+(\d+),(\d+) @@/);
+    assert.ok(m, `bad header ${head}`);
+    const lines = body.filter((l) => l !== "");
+    const oldN = lines.filter((l) => l[0] === " " || l[0] === "-").length;
+    const newN = lines.filter((l) => l[0] === " " || l[0] === "+").length;
+    assert.equal(Number(m[2]), oldN, `old count in ${head}`);
+    assert.equal(Number(m[4]), newN, `new count in ${head}`);
+    starts.push({ newStart: Number(m[3]), newN, oldStart: Number(m[1]), oldN });
+  }
+  return starts;
+}
+
+test("a single hunk larger than the limit is split into sub-hunks without losing lines", () => {
+  // 新規ファイルは 1 ハンクになる（PR #11 のレビュー指摘 #1 の再現）
+  const body = Array.from({ length: 400 }, (_, i) => `+new line ${i + 1} ${"q".repeat(30)}\n`).join("");
+  const d = `diff --git a/new.cpp b/new.cpp\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/new.cpp\n@@ -0,0 +1,400 @@\n${body}`;
   const max = 3000;
-  const pieces = splitFileDiff({ path: "huge.cpp", text: d }, max);
-  assert.equal(pieces.length, 1);
-  assert.ok(pieces[0].cut);
-  assert.ok(pieces[0].text.length <= max);
-  assert.match(pieces[0].text, /切り捨てました/);
-  // 切り捨て位置は行頭（行の途中で切れていない）
-  const beforeMarker = pieces[0].text.split("\n... (")[0];
-  assert.ok(beforeMarker.split("\n").slice(1).every((l) => l === "" || /^[@+\-\\ di]/.test(l)));
+  const pieces = splitFileDiff({ path: "new.cpp", text: d }, max);
+  assert.ok(pieces.length > 1);
+  for (const p of pieces) {
+    assert.ok(p.text.length <= max, `piece ${p.part} is ${p.text.length}`);
+    assert.equal(p.cut, false);
+    assert.ok(p.text.startsWith("diff --git a/new.cpp b/new.cpp\n"));
+  }
+  // 全行が欠けず重複せず、順番どおりに含まれる
+  const got = pieces.map((p) => p.text.split("\n").filter((l) => l.startsWith("+new line")).join("\n")).join("\n");
+  assert.equal(got, body.trimEnd());
+  // 小ハンクのヘッダは連続した行番号を指す（新規ファイルなので旧側は -0,0）
+  let expect = 1;
+  for (const p of pieces) {
+    for (const h of checkHunkHeaders(p.text)) {
+      assert.equal(h.newStart, expect);
+      assert.equal(h.oldStart, 0);
+      expect += h.newN;
+    }
+  }
+  assert.equal(expect, 401);
+  const r = buildChunks(d, { maxChars: max, maxChunks: 50 });
+  assert.deepEqual(r.partialFiles, []);
+  assert.deepEqual(r.skippedFiles, []);
+});
+
+test("sub-hunks of a mixed hunk keep correct old/new line numbers", () => {
+  const lines = [];
+  for (let i = 0; i < 300; i++) lines.push(i % 3 === 0 ? ` ctx ${i}\n` : i % 3 === 1 ? `-old ${i}\n` : `+new ${i} ${"w".repeat(25)}\n`);
+  const oldN = lines.filter((l) => l[0] !== "+").length;
+  const newN = lines.filter((l) => l[0] !== "-").length;
+  const h = `@@ -50,${oldN} +70,${newN} @@ void f()\n${lines.join("")}`;
+  const subs = splitHunk(h, 1500);
+  assert.ok(subs.length > 1);
+  let o = 50, n = 70;
+  for (const s of subs) {
+    assert.ok(s.text.length <= 1500);
+    assert.match(s.text, /^@@ -\d+,\d+ \+\d+,\d+ @@ void f\(\)\n/);
+    const [hd] = checkHunkHeaders(s.text);
+    assert.equal(hd.oldN === 0 ? hd.oldStart + 1 : hd.oldStart, o);
+    assert.equal(hd.newN === 0 ? hd.newStart + 1 : hd.newStart, n);
+    o += hd.oldN; n += hd.newN;
+  }
+  assert.equal(o, 50 + oldN);
+  assert.equal(n, 70 + newN);
+  assert.equal(subs.map((s) => s.text.replace(/^@@.*\n/, "")).join(""), lines.join(""));
+});
+
+test("only a single over-long line (e.g. minified) is cut and marked", () => {
+  const d = `diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n@@ -1,1 +1,2 @@\n+${"m".repeat(9000)}\n+short\n`;
+  const pieces = splitFileDiff({ path: "app.js", text: d }, 3000);
+  assert.ok(pieces.every((p) => p.text.length <= 3000));
+  assert.ok(pieces.some((p) => p.cut));
+  assert.ok(pieces.some((p) => p.text.includes("この行は長すぎるため")));
+  assert.ok(pieces.some((p) => p.text.includes("+short")));
+  const r = buildChunks(d, { maxChars: 3000, maxChunks: 5 });
+  assert.deepEqual(r.partialFiles, ["app.js"]);
 });
 
 // --- buildChunks -------------------------------------------------------------
@@ -131,12 +199,15 @@ test("chunks beyond maxChunks are reported as skipped, split files as partial", 
   assert.deepEqual(r.partialFiles, ["big.cpp"]);
 });
 
-test("a cut hunk makes the file partial even when all pieces are reviewed", () => {
+test("a huge single-hunk file is partial only when maxChunks runs out", () => {
   const d = fileDiff("huge.cpp", [400]);
-  const r = buildChunks(d, { maxChars: 3000, maxChunks: 5 });
-  assert.equal(r.chunks.length, 1);
-  assert.deepEqual(r.partialFiles, ["huge.cpp"]);
-  assert.deepEqual(r.skippedFiles, []);
+  const short = buildChunks(d, { maxChars: 3000, maxChunks: 5 });
+  assert.ok(short.totalChunks > 5);
+  assert.deepEqual(short.partialFiles, ["huge.cpp"]);
+  const enough = buildChunks(d, { maxChars: 3000, maxChunks: 20 });
+  assert.equal(enough.chunks.length, enough.totalChunks);
+  assert.deepEqual(enough.partialFiles, []);
+  assert.deepEqual(enough.skippedFiles, []);
 });
 
 test("property: random diffs keep every invariant", () => {
@@ -170,12 +241,15 @@ test("property: random diffs keep every invariant", () => {
     if (!anyCut && r.totalChunks <= maxChunks) {
       assert.deepEqual(r.skippedFiles, [], ctx);
       assert.deepEqual(r.partialFiles, [], ctx);
-      // 各ファイルの断片からハンク列を復元すると元と一致する
+      // 各ファイルの断片から本文の行（ハンクヘッダ以外）を復元すると元と一致する
+      // （大きいハンクは小ハンクに分かれ、ヘッダが付け直されるため、ヘッダ行は比較しない）
       const joined = r.chunks.map((c) => c.text).join("");
+      const bodyLines = (t) => t.split("\n").filter((l) => !l.startsWith("@@ "));
       for (const f of splitDiff(d)) {
         const { header: h, hunks } = splitHunks(f.text);
         const got = splitDiff(joined).filter((x) => x.path === f.path).map((x) => x.text.slice(h.length)).join("");
-        assert.equal(got, hunks.join(""), `${ctx} ${f.path}`);
+        assert.deepEqual(bodyLines(got), bodyLines(hunks.join("")), `${ctx} ${f.path}`);
+        checkHunkHeaders(got);
       }
     }
   }
@@ -196,4 +270,29 @@ test("PR #9-like shape: vendored files excluded, remainder split within maxChunk
   assert.deepEqual(r.partialFiles, []);
   assert.ok(r.chunks.length >= 2);
   assert.ok(r.files.includes("tests/fem_regression_test.cpp"));
+});
+
+// --- パスの解析（引用符付き・削除・名前の変更・バイナリ） ------------------------------
+import { unquoteGitPath } from "../lib/diff.mjs";
+
+test("unquoteGitPath decodes git's octal UTF-8 escapes and C escapes", () => {
+  assert.equal(unquoteGitPath(String.raw`"\346\227\245\346\234\254\350\252\236.txt"`), "日本語.txt");
+  assert.equal(unquoteGitPath(String.raw`"a\tb\"c\\d.txt"`), 'a\tb"c\\d.txt');
+  assert.equal(unquoteGitPath("plain/path.txt"), "plain/path.txt");
+});
+
+test("splitDiff finds the right path for every kind of file diff", () => {
+  const d = [
+    String.raw`diff --git "a/third_party/\346\227\245.h" "b/third_party/\346\227\245.h"` + "\nindex 1..2 100644\n" +
+      String.raw`--- "a/third_party/\346\227\245.h"` + "\n" + String.raw`+++ "b/third_party/\346\227\245.h"` + "\n@@ -1 +1 @@\n-a\n+b\n",
+    "diff --git a/with space.txt b/with space.txt\nindex 1..2 100644\n--- a/with space.txt\n+++ b/with space.txt\n@@ -1 +1 @@\n-a\n+b\n",
+    "diff --git a/gone.cpp b/gone.cpp\ndeleted file mode 100644\nindex 1..0\n--- a/gone.cpp\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+    "diff --git a/old name.cpp b/new name.cpp\nsimilarity index 100%\nrename from old name.cpp\nrename to new name.cpp\n",
+    "diff --git a/img.png b/img.png\nnew file mode 100644\nindex 0..1\nBinary files /dev/null and b/img.png differ\n",
+    "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n",
+  ].join("");
+  assert.deepEqual(splitDiff(d).map((f) => f.path),
+    ["third_party/日.h", "with space.txt", "gone.cpp", "new name.cpp", "img.png", "run.sh"]);
+  // 非 ASCII のパスにも除外パターンが効く
+  assert.equal(filterDiff(d, ["**/third_party/**"]).excluded, 1);
 });

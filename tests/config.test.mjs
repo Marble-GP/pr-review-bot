@@ -60,8 +60,17 @@ test("maxChunks defaults to 5 and is validated", async () => {
   for (const bad of [0, 21, 2.5, "3", -1]) {
     assert.throws(() => validateConfig({ repo: "o/r", model: "p/m", maxChunks: bad }), /maxChunks/);
   }
-  assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 15, maxChunks: 5 }), 90);
+  // 分割 5 回 + 統合パス 1 回
+  assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 15, maxChunks: 5 }), 105);
+  assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 15, maxChunks: 5, integrate: false }), 90);
+  // 分割しない設定（maxChunks 1）では統合パスは走らない
   assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 15, maxChunks: 1 }), 30);
   assert.equal(workflowTimeoutMinutes({ timeoutMinutes: 60, maxChunks: 20 }), 360);
-  assert.equal(workflowTimeoutMinutes({}), 90);
+  assert.equal(workflowTimeoutMinutes({}), 105);
+  const c = validateConfig({ repo: "o/r", model: "p/m" });
+  assert.equal(c.integrate, true);
+  assert.equal(c.fetchHeadFiles, true);
+  for (const key of ["integrate", "fetchHeadFiles"]) {
+    assert.throws(() => validateConfig({ repo: "o/r", model: "p/m", [key]: "yes" }), new RegExp(key));
+  }
 });
